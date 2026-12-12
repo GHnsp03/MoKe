@@ -11,15 +11,17 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
@@ -57,6 +59,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
     private var lastSyncedText: String = " "
     private var ignoreTextChange: Boolean = false
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private val density by lazy { resources.displayMetrics.density }
     private fun dp(v: Int): Int = (v * density).toInt()
 
@@ -82,7 +85,6 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
 
-        // Handle edge-to-edge & Gboard (IME) insets cleanly on Android 14/15/16
         rootFrame.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
                 val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
@@ -101,7 +103,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             }
         }
 
-        // 1. Ülemine tööriistariba
+        // 1. Ülemine tööriistariba (puhas: Olek + Z±/Keri + Nooled + Seaded)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -118,13 +120,17 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), 0, dp(10), 0)
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setOnClickListener { showConnectionDialog() }
         }
 
         zoomModeBtn = makePill("Z±", "#1D4ED8", "#FFFFFF", 12f).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(34)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(34)).apply { marginEnd = dp(4) }
             setOnClickListener {
                 trackpad.rightEdgeZoomMode = !trackpad.rightEdgeZoomMode
+                if (trackpad.rightEdgeZoomMode) {
+                    trackpad.stopAutoScroll()
+                }
                 trackpad.invalidate()
                 text = if (trackpad.rightEdgeZoomMode) "Z±" else "Keri"
                 setBackgroundDrawableSafe(if (trackpad.rightEdgeZoomMode) "#1D4ED8" else "#0F766E")
@@ -132,7 +138,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
         }
 
         dpadToggleBtn = makePill("Nooled", "#1D4ED8", "#FFFFFF", 11f).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(54), dp(34)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(34)).apply { marginEnd = dp(4) }
             setOnClickListener {
                 dpadVisible = !dpadVisible
                 dpad.visibility = if (dpadVisible) View.VISIBLE else View.GONE
@@ -140,24 +146,18 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             }
         }
 
-        val ringBtn = makePill("Ring", "#153243", "#FFFFFF", 12f).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(34)).apply { marginEnd = dp(4) }
-            setOnClickListener { openActionsRing() }
-        }
-
         val cfgBtn = makePill("⚙", "#153243", "#FFFFFF", 14f).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(34))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(34))
             setOnClickListener { showConfigDialog() }
         }
 
         topBar.addView(statusBtn)
         topBar.addView(zoomModeBtn)
         topBar.addView(dpadToggleBtn)
-        topBar.addView(ringBtn)
         topBar.addView(cfgBtn)
         mainCol.addView(topBar)
 
-        // 2. Keskosa: Inertsiga Trackpad
+        // 2. Keskosa: Inertsiga Trackpad + vabakäiguga kerimisserv
         trackpad = TrackpadView(this, engine).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -208,17 +208,17 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
         dpad = DPadView(this, engine).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(86)
+                dp(82)
             ).apply { bottomMargin = dp(5) }
         }
         mainCol.addView(dpad)
 
-        // 5. Grupi vahelehed ja dünaamiline nupuriba (config.txt põhjal)
+        // 5. Alumine 6-nupuline vaheleherida: Eesti | Töö | Redig | Ring | Txt | Äpid
         tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(26)
+                dp(30)
             ).apply { bottomMargin = dp(4) }
         }
         mainCol.addView(tabRow)
@@ -241,7 +241,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
         btnScroll.addView(buttonBar)
         mainCol.addView(btnScroll)
 
-        // 6. Alumine Gboardi sild (alati nähtaval ilma hiirt peitmata)
+        // 6. Alumine Gboardi sild
         val kbRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -299,11 +299,12 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
 
         rootFrame.addView(mainCol)
 
-        // Actions Ring kiht
         ringOverlay = ActionsRingOverlay(
             this,
             onSelect = { btn ->
-                ringOverlay.visibility = View.GONE
+                if (!btn.keepOpen) {
+                    ringOverlay.visibility = View.GONE
+                }
                 engine.sendButton(btn)
             },
             onClose = {
@@ -380,7 +381,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 if (ignoreTextChange || s == null) return
-                var curr = s.toString()
+                val curr = s.toString()
 
                 if (curr.contains('\n')) {
                     val clean = curr.replace("\n", "")
@@ -399,7 +400,6 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
                 diffAndSend(lastSyncedText, curr)
                 lastSyncedText = curr
 
-                // Puhasta puhver vaikselt pärast tühikut, et kast ei kasvaks lõputult
                 if (curr.length > 50 && curr.endsWith(" ")) {
                     ignoreTextChange = true
                     s.replace(0, s.length - 1, "")
@@ -421,8 +421,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             engine.sendBackspaces(toDelete)
         }
         if (prefix < newStr.length) {
-            val toAdd = newStr.substring(prefix)
-            engine.sendText(toAdd)
+            engine.sendText(newStr.substring(prefix))
         }
     }
 
@@ -446,7 +445,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
         }
     }
 
-    // --- Dünaamilised nupud config.txt põhjal ---
+    // --- Dünaamilised nupud ja alumine 6-nupuline vaheleherida ---
 
     private fun reloadButtonsFromConfig() {
         val raw = MoKeConfig.loadConfigText(this)
@@ -469,14 +468,14 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
         for (grp in barGroups) {
             val selected = grp == activeGroup
             val label = when (grp) {
-                "riba1" -> "1: Eesti"
-                "riba2" -> "2: Redig"
-                "riba3" -> "3: Tööriistad"
+                "riba1" -> "Eesti"
+                "riba2" -> "Töö"
+                "riba3" -> "Redig"
                 else -> grp
             }
             val tab = makePill(label, if (selected) "#1E40AF" else "#102531", "#E2E8F0", 11f).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                    marginEnd = dp(4)
+                    marginEnd = dp(3)
                 }
                 setOnClickListener {
                     activeGroup = grp
@@ -486,6 +485,28 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             }
             tabRow.addView(tab)
         }
+
+        val ringTab = makePill("Ring", "#153243", "#7DD3FC", 11f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f).apply {
+                marginEnd = dp(3)
+            }
+            setOnClickListener { openActionsRing() }
+        }
+        tabRow.addView(ringTab)
+
+        val txtTab = makePill("Txt", "#153243", "#FCD34D", 11f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.85f).apply {
+                marginEnd = dp(3)
+            }
+            setOnClickListener { showPromptsDialog() }
+        }
+        tabRow.addView(txtTab)
+
+        val appsTab = makePill("Äpid", "#153243", "#6EE7B7", 11f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f)
+            setOnClickListener { showAppsDialog() }
+        }
+        tabRow.addView(appsTab)
     }
 
     private fun renderButtonBar() {
@@ -521,6 +542,308 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
         ringOverlay.buttons = ringItems
         ringOverlay.visibility = View.VISIBLE
         ringOverlay.invalidate()
+    }
+
+    // --- Ring2: Pikad korduvad tekstid / AI promptid ---
+
+    private fun showPromptsDialog() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+
+        val searchBox = EditText(this).apply {
+            hint = "Otsi pealkirja..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            setSingleLine(true)
+        }
+        root.addView(searchBox)
+
+        val listScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(320)
+            )
+        }
+        val listCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        listScroll.addView(listCol)
+        root.addView(listScroll)
+
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Tekstid ja promptid (A–Ü)")
+            .setView(root)
+            .setNeutralButton("Muuda / Tõmba", null)
+            .setNegativeButton("Sulge", null)
+            .create()
+
+        fun populateList(query: String) {
+            listCol.removeAllViews()
+            val prompts = MoKeConfig.parsePrompts(MoKeConfig.loadPromptsText(this))
+                .filter { query.isBlank() || it.title.contains(query, ignoreCase = true) }
+
+            if (prompts.isEmpty()) {
+                val empty = TextView(this).apply {
+                    text = "Ühtegi teksti ei leitud."
+                    setTextColor(Color.LTGRAY)
+                    setPadding(dp(4), dp(12), dp(4), dp(12))
+                }
+                listCol.addView(empty)
+                return
+            }
+
+            for (p in prompts) {
+                val item = makePill(p.title, "#153243", "#FFFFFF", 13f).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        engine.pasteLongText(p.body) { res ->
+                            res.onFailure { err ->
+                                Toast.makeText(this@MainActivity, "Viga: ${err.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        dialog.dismiss()
+                    }
+                }
+                listCol.addView(item)
+            }
+        }
+
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                populateList(s?.toString() ?: "")
+            }
+        })
+
+        populateList("")
+        dialog.show()
+
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            dialog.dismiss()
+            showPromptsEditorDialog()
+        }
+    }
+
+    private fun showPromptsEditorDialog() {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val edit = EditText(this).apply {
+            setText(MoKeConfig.loadPromptsText(this@MainActivity))
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            minLines = 12
+        }
+        box.addView(edit)
+
+        val pullBtn = Button(this).apply {
+            text = "Tõmba prompts.txt arvutist (Wi-Fi)"
+            setOnClickListener {
+                engine.fetchTextFromPc("prompts.txt") { res ->
+                    res.onSuccess { txt ->
+                        edit.setText(txt)
+                        Toast.makeText(this@MainActivity, "Laetud! Vajuta Salvesta.", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(this@MainActivity, "Viga: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        box.addView(pullBtn)
+        scroll.addView(box)
+
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Muuda tekste (prompts.txt)")
+            .setView(scroll)
+            .setPositiveButton("Salvesta") { _, _ ->
+                MoKeConfig.savePromptsText(this, edit.text.toString())
+                showPromptsDialog()
+            }
+            .setNegativeButton("Loobu", null)
+            .show()
+    }
+
+    // --- Ring3: Lahtised aknad, Taskbari äpid ja Landscape/Portrait akende paigutus ---
+
+    private fun showAppsDialog() {
+        if (engine.useBluetooth || engine.targetIp.isEmpty()) {
+            Toast.makeText(this, "Äppide ja akende juhtimine töötab Wi-Fi UDP ühendusega.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+
+        // Nutikas akende paigutus: töötab aktiivse akna ekraani suuna järgi (Landscape vs Portrait)
+        val tileLabel = TextView(this).apply {
+            text = "Aktiivse akna paigutus (tunnistab ekraani suunda):"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, 0, 0, dp(4))
+        }
+        root.addView(tileLabel)
+
+        val tileRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38)
+            ).apply { bottomMargin = dp(10) }
+        }
+        val tileItems = listOf(
+            "Pool 1" to "HALF1",
+            "Pool 2" to "HALF2",
+            "Täis" to "FULL",
+            "Ekraan ➔" to "NEXT"
+        )
+        for ((idx, pair) in tileItems.withIndex()) {
+            val btn = makePill(pair.first, "#1E40AF", "#FFFFFF", 11f).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (idx < tileItems.lastIndex) marginEnd = dp(4)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    engine.tileWindow(pair.second)
+                }
+            }
+            tileRow.addView(btn)
+        }
+        root.addView(tileRow)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(330)
+            )
+        }
+        val contentCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(contentCol)
+        root.addView(scroll)
+
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Äpid ja aknad")
+            .setView(root)
+            .setNeutralButton("Värskenda", null)
+            .setNegativeButton("Sulge", null)
+            .create()
+
+        fun loadList(refreshPinned: Boolean) {
+            contentCol.removeAllViews()
+            val loading = TextView(this).apply {
+                text = "Laen YOGA aknaid ja äppe..."
+                setTextColor(Color.LTGRAY)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+            }
+            contentCol.addView(loading)
+
+            engine.fetchApps(refreshPinned) { res ->
+                contentCol.removeAllViews()
+                res.onFailure { err ->
+                    val errTv = TextView(this).apply {
+                        text = "Ei saanud nimekirja: ${err.message}"
+                        setTextColor(Color.parseColor("#FCA5A5"))
+                    }
+                    contentCol.addView(errTv)
+                }.onSuccess { data ->
+                    val winHdr = TextView(this).apply {
+                        text = "LAHTISED AKNAD (klikk: ette / minimeeri)"
+                        setTextColor(Color.parseColor("#7DD3FC"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(0, dp(2), 0, dp(6))
+                    }
+                    contentCol.addView(winHdr)
+
+                    for (w in data.windows) {
+                        val badge = when {
+                            w.active && !w.minimized -> "● "
+                            w.minimized -> "▫ "
+                            else -> ""
+                        }
+                        val bg = when {
+                            w.active && !w.minimized -> "#113A2F"
+                            w.minimized -> "#10202B"
+                            else -> "#153243"
+                        }
+                        val fg = if (w.active && !w.minimized) "#6EE7B7" else if (w.minimized) "#94A3B8" else "#FFFFFF"
+                        val shortProc = if (w.proc.isNotEmpty()) "${w.proc}: " else ""
+                        val item = makePill("$badge$shortProc${w.title}", bg, fg, 12f).apply {
+                            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setPadding(dp(10), dp(9), dp(10), dp(9))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(5) }
+                            setOnClickListener {
+                                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                engine.triggerAppAction(hwnd = w.hwnd) {
+                                    uiHandler.postDelayed({ if (dialog.isShowing) loadList(false) }, 250L)
+                                }
+                            }
+                        }
+                        contentCol.addView(item)
+                    }
+
+                    if (data.pinned.isNotEmpty()) {
+                        val pinHdr = TextView(this).apply {
+                            text = "TASKBARILE PINNITUD ÄPID"
+                            setTextColor(Color.parseColor("#FCD34D"))
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            typeface = Typeface.DEFAULT_BOLD
+                            setPadding(0, dp(10), 0, dp(6))
+                        }
+                        contentCol.addView(pinHdr)
+
+                        for (p in data.pinned) {
+                            val item = makePill("▶ ${p.name}", "#18374A", "#FFFFFF", 12f).apply {
+                                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                setPadding(dp(10), dp(9), dp(10), dp(9))
+                                layoutParams = LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.MATCH_PARENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { bottomMargin = dp(5) }
+                                setOnClickListener {
+                                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    engine.triggerAppAction(lnk = p.lnk, target = p.target) {
+                                        uiHandler.postDelayed({ if (dialog.isShowing) loadList(false) }, 650L)
+                                    }
+                                }
+                            }
+                            contentCol.addView(item)
+                        }
+                    }
+                }
+            }
+        }
+
+        dialog.show()
+        loadList(false)
+
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            loadList(true)
+        }
     }
 
     // --- Ühenduse dialoog (Wi-Fi UDP & Bluetooth HID) ---
@@ -714,7 +1037,7 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
         val pullBtn = Button(this).apply {
             text = "Tõmba config.txt arvutist (Wi-Fi)"
             setOnClickListener {
-                engine.fetchConfigFromPc { res ->
+                engine.fetchTextFromPc("config.txt") { res ->
                     res.onSuccess { txt ->
                         cfgEdit.setText(txt)
                         Toast.makeText(this@MainActivity, "Laetud! Vajuta Salvesta.", Toast.LENGTH_SHORT).show()
@@ -765,8 +1088,6 @@ class MainActivity : Activity(), MoKeEngine.StatusListener {
             engine.initBtIfNeeded()
         }
     }
-
-    // --- Abimeetodid ---
 
     private fun makePill(label: String, bgHex: String, txtHex: String, sp: Float): TextView {
         return TextView(this).apply {
