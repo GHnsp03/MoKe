@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -29,49 +30,91 @@ data class MoKeButton(
     val label: String,
     val type: String,
     val command: String,
-    val group: String
+    val group: String,
+    val keepOpen: Boolean = false
+)
+
+data class MoKePrompt(
+    val title: String,
+    val body: String
+)
+
+data class AppWindowItem(
+    val hwnd: Long,
+    val title: String,
+    val proc: String,
+    val active: Boolean,
+    val minimized: Boolean
+)
+
+data class PinnedAppItem(
+    val name: String,
+    val lnk: String,
+    val target: String
+)
+
+data class AppsResponse(
+    val windows: List<AppWindowItem>,
+    val pinned: List<PinnedAppItem>
 )
 
 object MoKeConfig {
     private const val PREFS_NAME = "moke_prefs"
     private const val KEY_CONFIG = "config_txt"
+    private const val KEY_PROMPTS = "prompts_txt"
     private const val KEY_IP = "pc_ip"
     private const val KEY_HOST = "pc_host"
     private const val KEY_MODE = "transport_mode"
     private const val KEY_SENS = "sensitivity"
 
     const val DEFAULT_CONFIG = """# MoKe nuppude seadistusfail
-# Formaat: Silt | Tüüp | Käsk | Grupp (riba1, riba2, riba3, ring)
-# Tüübid: KEY, TEXT, BRIGHT
+# Formaat: Silt | Tüüp | Käsk | Grupp (riba1, riba2, riba3, ring) | Valikuline: KEEP
 
 „ | TEXT | „ | riba1
 “ | TEXT | “ | riba1
 ’ | TEXT | ’ | riba1
 – | TEXT | – | riba1
-Ctrl+↵ | KEY | CTRL+ENTER | riba1
+Reserv | TEXT | … | riba1
 
-Copy | KEY | CTRL+C | riba2
-Paste | KEY | CTRL+V | riba2
-Undo | KEY | CTRL+Z | riba2
-Txt | KEY | WIN+SHIFT+T | riba2
-Crop | KEY | WIN+CTRL+SHIFT+R | riba2
+Ins | KEY | INS | riba2
+Del | KEY | DEL | riba2
+Ctrl+↵ | KEY | CTRL+ENTER | riba2
+Lõikel. | KEY | WIN+V | riba2
+Lõige | KEY | WIN+SHIFT+S | riba2
 
-Cut | KEY | CTRL+X | riba3
 Redo | KEY | CTRL+Y | riba3
-ESC | KEY | ESC | riba3
-Ctrl+Ins | KEY | CTRL+INS | riba3
-Win+Tab | KEY | WIN+TAB | riba3
+Undo | KEY | CTRL+Z | riba3
+Cut | KEY | CTRL+X | riba3
+Paste | KEY | CTRL+V | riba3
+Copy | KEY | CTRL+C | riba3
 
-Bright+ | BRIGHT | 10 | ring
-Bright- | BRIGHT | -10 | ring
+Bright+ | BRIGHT | 10 | ring | KEEP
+Bright- | BRIGHT | -10 | ring | KEEP
 F11 | KEY | F11 | ring
 Print | KEY | PRINT | ring
 Task | KEY | CTRL+SHIFT+ESC | ring
 Pause | KEY | PAUSE | ring
-Vol+ | KEY | VOL+ | ring
-Vol- | KEY | VOL- | ring
+Vol+ | KEY | VOL+ | ring | KEEP
+Vol- | KEY | VOL- | ring | KEEP
 Mute | KEY | MUTE | ring
 Voice | KEY | WIN+H | ring
+"""
+
+    const val DEFAULT_PROMPTS = """# MoKe korduvad tekstid / AI promptid
+# Pane iga pealkiri nurksulgudesse [Pealkiri] ja järgnevatele ridadele tekst ise.
+
+[AI: Kokkuvõte eesti keeles]
+Tee sellest tekstist lühike ja selge kokkuvõte 5 punktina eesti keeles:
+
+[AI: Paranda sõnastust]
+Paranda järgneva teksti õigekiri ja tee sõnastus sujuvamaks, säilitades algse mõtte:
+
+[Kiri: Tänan vastuse eest]
+Tere!
+
+Tänan kiire vastuse eest. Vaatan materjalid üle ja annan esimesel võimalusel märku.
+
+Parimate soovidega
 """
 
     fun loadConfigText(ctx: Context): String {
@@ -82,6 +125,16 @@ Voice | KEY | WIN+H | ring
     fun saveConfigText(ctx: Context, text: String) {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(KEY_CONFIG, text).apply()
+    }
+
+    fun loadPromptsText(ctx: Context): String {
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString(KEY_PROMPTS, DEFAULT_PROMPTS) ?: DEFAULT_PROMPTS
+    }
+
+    fun savePromptsText(ctx: Context, text: String) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_PROMPTS, text).apply()
     }
 
     fun parseButtons(raw: String): List<MoKeButton> {
@@ -95,12 +148,42 @@ Voice | KEY | WIN+H | ring
                 val type = parts[1].trim().uppercase()
                 val cmd = parts[2].trim()
                 val group = if (parts.size >= 4) parts[3].trim().lowercase() else "riba1"
+                val keep = if (parts.size >= 5) parts[4].trim().equals("KEEP", ignoreCase = true) else false
                 if (label.isNotEmpty() && cmd.isNotEmpty()) {
-                    list.add(MoKeButton(label, type, cmd, group))
+                    list.add(MoKeButton(label, type, cmd, group, keep))
                 }
             }
         }
         return list
+    }
+
+    fun parsePrompts(raw: String): List<MoKePrompt> {
+        val list = mutableListOf<MoKePrompt>()
+        var currentTitle: String? = null
+        val sb = StringBuilder()
+
+        fun flush() {
+            val title = currentTitle ?: return
+            val body = sb.toString().trim()
+            if (title.isNotEmpty() && body.isNotEmpty()) {
+                list.add(MoKePrompt(title, body))
+            }
+        }
+
+        for (line in raw.lines()) {
+            val trimmed = line.trim()
+            if (currentTitle == null && (trimmed.isEmpty() || trimmed.startsWith("#"))) continue
+            if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length > 2) {
+                flush()
+                currentTitle = trimmed.substring(1, trimmed.length - 1).trim()
+                sb.clear()
+            } else if (currentTitle != null) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(line)
+            }
+        }
+        flush()
+        return list.sortedBy { it.title.lowercase() }
     }
 
     fun getSavedIp(ctx: Context): String =
@@ -155,7 +238,6 @@ class MoKeEngine(private val context: Context) {
     private val udpPort = 47777
     private var udpSocket: DatagramSocket? = null
 
-    // Koondatud hiire- ja kerimisliikumised (ei ummista kanalit!)
     private val pendingDx = AtomicInteger(0)
     private val pendingDy = AtomicInteger(0)
     private val pendingWheel = AtomicInteger(0)
@@ -165,7 +247,6 @@ class MoKeEngine(private val context: Context) {
     private val discreteQueue = ConcurrentLinkedQueue<() -> Unit>()
     private val running = AtomicBoolean(true)
 
-    // Bluetooth HID
     private var btAdapter: BluetoothAdapter? = null
     private var btHid: BluetoothHidDevice? = null
     private var btConnectedDevice: BluetoothDevice? = null
@@ -202,7 +283,6 @@ class MoKeEngine(private val context: Context) {
             }
 
             try {
-                // ~80 Hz max saatmistihedus hoiab ära BT ummistuse ja hoiab UDP sujuvana
                 Thread.sleep(if (didWork) 12L else 10L)
             } catch (_: InterruptedException) {
                 break
@@ -371,18 +451,62 @@ class MoKeEngine(private val context: Context) {
         }
     }
 
-    // --- Wi-Fi UDP ja seadme leidmine ---
+    fun tileWindow(mode: String) {
+        if (!useBluetooth) {
+            discreteQueue.add { sendUdpRaw("TILE $mode") }
+        }
+    }
+
+    fun pasteLongText(text: String, onDone: (Result<Unit>) -> Unit) {
+        if (useBluetooth) {
+            sendText(text)
+            onDone(Result.success(Unit))
+            return
+        }
+        val ip = targetIp
+        if (ip.isEmpty()) {
+            onDone(Result.failure(IllegalStateException("Arvuti pole ühendatud")))
+            return
+        }
+        Thread {
+            try {
+                val url = URL("http://$ip:47778/paste")
+                val conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 2500
+                conn.readTimeout = 2500
+                conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                conn.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                if (code != 200) throw RuntimeException("HTTP $code")
+                mainHandler.post { onDone(Result.success(Unit)) }
+            } catch (e: Throwable) {
+                mainHandler.post { onDone(Result.failure(e)) }
+            }
+        }.start()
+    }
+
+    // --- Wi-Fi UDP ja HTTP päringud ---
 
     private fun sendUdpRaw(msg: String) {
         val ip = targetIp
-        val sock = udpSocket ?: return
         if (ip.isEmpty()) return
         try {
+            var sock = udpSocket
+            if (sock == null || sock.isClosed) {
+                sock = DatagramSocket()
+                udpSocket = sock
+            }
             val bytes = msg.toByteArray(Charsets.UTF_8)
             val addr = InetAddress.getByName(ip)
-            val pkt = DatagramPacket(bytes, bytes.size, addr, udpPort)
-            sock.send(pkt)
+            sock.send(DatagramPacket(bytes, bytes.size, addr, udpPort))
         } catch (_: Throwable) {
+            try {
+                udpSocket?.close()
+            } catch (_: Throwable) {
+            }
+            udpSocket = null
         }
     }
 
@@ -443,7 +567,7 @@ class MoKeEngine(private val context: Context) {
         }.start()
     }
 
-    fun fetchConfigFromPc(onDone: (Result<String>) -> Unit) {
+    fun fetchTextFromPc(endpoint: String, onDone: (Result<String>) -> Unit) {
         val ip = targetIp
         if (ip.isEmpty()) {
             onDone(Result.failure(IllegalStateException("Vali kõigepealt arvuti IP")))
@@ -451,7 +575,7 @@ class MoKeEngine(private val context: Context) {
         }
         Thread {
             try {
-                val url = URL("http://$ip:47778/config.txt")
+                val url = URL("http://$ip:47778/$endpoint")
                 val conn = url.openConnection() as HttpURLConnection
                 conn.connectTimeout = 3000
                 conn.readTimeout = 3000
@@ -463,6 +587,79 @@ class MoKeEngine(private val context: Context) {
                 mainHandler.post { onDone(Result.success(text)) }
             } catch (e: Throwable) {
                 mainHandler.post { onDone(Result.failure(e)) }
+            }
+        }.start()
+    }
+
+    fun fetchApps(refresh: Boolean = false, onDone: (Result<AppsResponse>) -> Unit) {
+        val endpoint = if (refresh) "apps?refresh=1" else "apps"
+        fetchTextFromPc(endpoint) { res ->
+            res.onSuccess { jsonStr ->
+                try {
+                    val root = JSONObject(jsonStr)
+                    val winsJson = root.optJSONArray("windows")
+                    val wins = mutableListOf<AppWindowItem>()
+                    if (winsJson != null) {
+                        for (i in 0 until winsJson.length()) {
+                            val o = winsJson.getJSONObject(i)
+                            wins.add(
+                                AppWindowItem(
+                                    hwnd = o.optLong("hwnd"),
+                                    title = o.optString("title"),
+                                    proc = o.optString("proc"),
+                                    active = o.optBoolean("active"),
+                                    minimized = o.optBoolean("minimized")
+                                )
+                            )
+                        }
+                    }
+                    val pinJson = root.optJSONArray("pinned")
+                    val pinned = mutableListOf<PinnedAppItem>()
+                    if (pinJson != null) {
+                        for (i in 0 until pinJson.length()) {
+                            val o = pinJson.getJSONObject(i)
+                            pinned.add(
+                                PinnedAppItem(
+                                    name = o.optString("name"),
+                                    lnk = o.optString("lnk"),
+                                    target = o.optString("target")
+                                )
+                            )
+                        }
+                    }
+                    onDone(Result.success(AppsResponse(wins, pinned)))
+                } catch (e: Throwable) {
+                    onDone(Result.failure(e))
+                }
+            }.onFailure {
+                onDone(Result.failure(it))
+            }
+        }
+    }
+
+    fun triggerAppAction(hwnd: Long = 0L, lnk: String = "", target: String = "", onDone: (() -> Unit)? = null) {
+        val ip = targetIp
+        if (ip.isEmpty()) return
+        Thread {
+            try {
+                val obj = JSONObject().apply {
+                    put("hwnd", hwnd)
+                    put("lnk", lnk)
+                    put("target", target)
+                }
+                val url = URL("http://$ip:47778/app-action")
+                val conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 2500
+                conn.readTimeout = 2500
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.outputStream.use { it.write(obj.toString().toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+            } catch (_: Throwable) {
+            }
+            if (onDone != null) {
+                mainHandler.post { onDone() }
             }
         }.start()
     }
@@ -711,7 +908,6 @@ class MoKeEngine(private val context: Context) {
 
     companion object {
         private val HID_DESCRIPTOR = byteArrayOf(
-            // Report ID 1: Mouse + Wheel + HWheel
             0x05, 0x01, 0x09, 0x02, 0xA1.toByte(), 0x01,
             0x85.toByte(), 0x01, 0x09, 0x01, 0xA1.toByte(), 0x00,
             0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
@@ -723,7 +919,6 @@ class MoKeEngine(private val context: Context) {
             0x15, 0x81.toByte(), 0x25, 0x7F, 0x75, 0x08, 0x95.toByte(), 0x01, 0x81.toByte(), 0x06,
             0xC0.toByte(), 0xC0.toByte(),
 
-            // Report ID 2: Keyboard
             0x05, 0x01, 0x09, 0x06, 0xA1.toByte(), 0x01,
             0x85.toByte(), 0x02,
             0x05, 0x07, 0x19, 0xE0.toByte(), 0x29, 0xE7.toByte(),
@@ -733,7 +928,6 @@ class MoKeEngine(private val context: Context) {
             0x05, 0x07, 0x19, 0x00, 0x29, 0x73, 0x81.toByte(), 0x00,
             0xC0.toByte(),
 
-            // Report ID 3: Consumer Control (Vol+, Vol-, Mute, Play/Pause)
             0x05, 0x0C, 0x09, 0x01, 0xA1.toByte(), 0x01,
             0x85.toByte(), 0x03,
             0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95.toByte(), 0x04,
