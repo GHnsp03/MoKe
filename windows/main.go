@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +23,7 @@ var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	shell32  = syscall.NewLazyDLL("shell32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	dwmapi   = syscall.NewLazyDLL("dwmapi.dll")
 
 	procSendInput             = user32.NewProc("SendInput")
 	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
@@ -32,6 +35,26 @@ var (
 	procPostMessageW          = user32.NewProc("PostMessageW")
 	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
 	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
+	procGetForegroundWindow   = user32.NewProc("GetForegroundWindow")
+	procBringWindowToTop      = user32.NewProc("BringWindowToTop")
+	procShowWindow            = user32.NewProc("ShowWindow")
+	procIsIconic              = user32.NewProc("IsIconic")
+	procIsWindowVisible       = user32.NewProc("IsWindowVisible")
+	procGetWindowTextW        = user32.NewProc("GetWindowTextW")
+	procGetWindowTextLengthW  = user32.NewProc("GetWindowTextLengthW")
+	procGetClassNameW         = user32.NewProc("GetClassNameW")
+	procGetWindowLongW        = user32.NewProc("GetWindowLongW")
+	procGetWindowThreadProcId = user32.NewProc("GetWindowThreadProcessId")
+	procAttachThreadInput     = user32.NewProc("AttachThreadInput")
+	procEnumWindows           = user32.NewProc("EnumWindows")
+	procEnumDisplayMonitors   = user32.NewProc("EnumDisplayMonitors")
+	procMonitorFromWindow     = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW       = user32.NewProc("GetMonitorInfoW")
+	procSetWindowPos          = user32.NewProc("SetWindowPos")
+	procOpenClipboard         = user32.NewProc("OpenClipboard")
+	procCloseClipboard        = user32.NewProc("CloseClipboard")
+	procEmptyClipboard        = user32.NewProc("EmptyClipboard")
+	procSetClipboardData      = user32.NewProc("SetClipboardData")
 	procGetCursorPos          = user32.NewProc("GetCursorPos")
 	procLoadIconW             = user32.NewProc("LoadIconW")
 	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
@@ -41,15 +64,30 @@ var (
 	procMessageBoxW           = user32.NewProc("MessageBoxW")
 	procRegisterWindowMessage = user32.NewProc("RegisterWindowMessageW")
 
-	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
-	procCreateMutexW     = kernel32.NewProc("CreateMutexW")
+	procShellNotifyIconW       = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW       = kernel32.NewProc("GetModuleHandleW")
+	procCreateMutexW           = kernel32.NewProc("CreateMutexW")
+	procGetCurrentThreadId     = kernel32.NewProc("GetCurrentThreadId")
+	procOpenProcess            = kernel32.NewProc("OpenProcess")
+	procCloseHandle            = kernel32.NewProc("CloseHandle")
+	procQueryFullProcessImageW = kernel32.NewProc("QueryFullProcessImageNameW")
+	procGlobalAlloc            = kernel32.NewProc("GlobalAlloc")
+	procGlobalFree             = kernel32.NewProc("GlobalFree")
+	procGlobalLock             = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock           = kernel32.NewProc("GlobalUnlock")
+	procDwmGetWindowAttribute  = dwmapi.NewProc("DwmGetWindowAttribute")
 
 	brightMu      sync.Mutex
+	clipMu        sync.Mutex
+	pinnedMu      sync.Mutex
 	globalCfgPath string
+	globalPrmPath string
 	trayHwnd      uintptr
 	wmTaskbar     uint32
 	wndProcPtr    = syscall.NewCallback(trayWndProc)
+	enumWinPtr    = syscall.NewCallback(enumWindowsCb)
+	enumMonPtr    = syscall.NewCallback(enumMonitorsCb)
+	cachedPinned  []PinnedApp
 )
 
 const (
@@ -87,11 +125,16 @@ const (
 	mfChecked   = 0x0008
 	mfSeparator = 0x0800
 
-	idInfoIP     = 1000
-	idOpenConfig = 1001
-	idOpenFolder = 1002
-	idToggleAuto = 1003
-	idExit       = 1004
+	idInfoIP      = 1000
+	idOpenConfig  = 1001
+	idOpenPrompts = 1002
+	idOpenFolder  = 1003
+	idToggleAuto  = 1004
+	idExit        = 1005
+
+	swMaximize = 3
+	swMinimize = 6
+	swRestore  = 9
 )
 
 type mouseInput struct {
@@ -166,6 +209,36 @@ type winMsg struct {
 	LParam  uintptr
 	Time    uint32
 	Pt      point
+}
+
+type rect struct {
+	Left, Top, Right, Bottom int32
+}
+
+type monitorInfo struct {
+	CbSize    uint32
+	RcMonitor rect
+	RcWork    rect
+	DwFlags   uint32
+}
+
+type WindowInfo struct {
+	Hwnd      int64  `json:"hwnd"`
+	Title     string `json:"title"`
+	Proc      string `json:"proc"`
+	Active    bool   `json:"active"`
+	Minimized bool   `json:"minimized"`
+}
+
+type PinnedApp struct {
+	Name   string `json:"name"`
+	Lnk    string `json:"lnk"`
+	Target string `json:"target"`
+}
+
+type AppsPayload struct {
+	Windows []WindowInfo `json:"windows"`
+	Pinned  []PinnedApp  `json:"pinned"`
 }
 
 func u16Ptr(s string) *uint16 {
@@ -263,6 +336,53 @@ func sendUnicodeText(text string) {
 		)
 	}
 	sendKB(inputs)
+}
+
+func pasteTextViaClipboard(text string) {
+	if text == "" {
+		return
+	}
+	clipMu.Lock()
+	defer clipMu.Unlock()
+
+	norm := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
+	units := utf16.Encode([]rune(norm + "\x00"))
+	byteLen := uintptr(len(units) * 2)
+
+	opened := false
+	for i := 0; i < 6; i++ {
+		r, _, _ := procOpenClipboard.Call(0)
+		if r != 0 {
+			opened = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !opened {
+		sendUnicodeText(text)
+		return
+	}
+
+	_, _, _ = procEmptyClipboard.Call()
+	hMem, _, _ := procGlobalAlloc.Call(0x0042, byteLen) // GHND
+	if hMem != 0 {
+		ptr, _, _ := procGlobalLock.Call(hMem)
+		if ptr != 0 {
+			dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(units))
+			copy(dst, units)
+			_, _, _ = procGlobalUnlock.Call(hMem)
+			ret, _, _ := procSetClipboardData.Call(13, hMem) // CF_UNICODETEXT
+			if ret == 0 {
+				_, _, _ = procGlobalFree.Call(hMem)
+			}
+		} else {
+			_, _, _ = procGlobalFree.Call(hMem)
+		}
+	}
+	_, _, _ = procCloseClipboard.Call()
+
+	time.Sleep(30 * time.Millisecond)
+	sendKeyCombo([]uint16{0x11, 'V'})
 }
 
 func isExtendedKey(vk uint16) bool {
@@ -384,41 +504,339 @@ func adjustBrightness(delta int) {
 	}()
 }
 
+// --- Akende loetelu, Taskbari äpid ja Landscape/Portrait paigutus ---
+
+var (
+	enumWinList []WindowInfo
+	enumWinMu   sync.Mutex
+	fgWinCur    uintptr
+)
+
+func getWindowTitle(hwnd uintptr) string {
+	length, _, _ := procGetWindowTextLengthW.Call(hwnd)
+	if length == 0 {
+		return ""
+	}
+	buf := make([]uint16, length+1)
+	_, _, _ = procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), length+1)
+	return syscall.UTF16ToString(buf)
+}
+
+func getWindowClass(hwnd uintptr) string {
+	buf := make([]uint16, 128)
+	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), 128)
+	if n == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:n])
+}
+
+func getProcessExeName(hwnd uintptr) string {
+	var pid uint32
+	_, _, _ = procGetWindowThreadProcId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return ""
+	}
+	hProc, _, _ := procOpenProcess.Call(0x1000, 0, uintptr(pid)) // PROCESS_QUERY_LIMITED_INFORMATION
+	if hProc == 0 {
+		return ""
+	}
+	defer procCloseHandle.Call(hProc)
+	buf := make([]uint16, 512)
+	size := uint32(len(buf))
+	r, _, _ := procQueryFullProcessImageW.Call(hProc, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	if r == 0 {
+		return ""
+	}
+	full := syscall.UTF16ToString(buf[:size])
+	return filepath.Base(full)
+}
+
+func enumWindowsCb(hwnd, lParam uintptr) uintptr {
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if vis == 0 {
+		return 1
+	}
+	var cloaked uint32
+	_, _, _ = procDwmGetWindowAttribute.Call(hwnd, 14, uintptr(unsafe.Pointer(&cloaked)), 4)
+	if cloaked != 0 {
+		return 1
+	}
+	const gwlExStyle = ^uintptr(19) // -20
+	exStyle, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
+	const wsExToolWindow = 0x00000080
+	const wsExAppWindow = 0x00040000
+	if (exStyle&wsExToolWindow) != 0 && (exStyle&wsExAppWindow) == 0 {
+		return 1
+	}
+	title := strings.TrimSpace(getWindowTitle(hwnd))
+	if title == "" {
+		return 1
+	}
+	cls := getWindowClass(hwnd)
+	if cls == "Progman" || cls == "Shell_TrayWnd" || cls == "WorkerW" || cls == "Windows.UI.Core.CoreWindow" {
+		return 1
+	}
+	proc := getProcessExeName(hwnd)
+	if strings.EqualFold(proc, "MoKeReceiver.exe") {
+		return 1
+	}
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	enumWinList = append(enumWinList, WindowInfo{
+		Hwnd:      int64(hwnd),
+		Title:     title,
+		Proc:      strings.TrimSuffix(proc, filepath.Ext(proc)),
+		Active:    hwnd == fgWinCur,
+		Minimized: iconic != 0,
+	})
+	return 1
+}
+
+func listOpenWindows() []WindowInfo {
+	enumWinMu.Lock()
+	defer enumWinMu.Unlock()
+	enumWinList = nil
+	fgWinCur, _, _ = procGetForegroundWindow.Call()
+	_, _, _ = procEnumWindows.Call(enumWinPtr, 0)
+	res := make([]WindowInfo, len(enumWinList))
+	copy(res, enumWinList)
+	return res
+}
+
+func refreshPinnedApps() {
+	ps := `$sh = New-Object -ComObject WScript.Shell; ` +
+		`$dir = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'; ` +
+		`Get-ChildItem -Path (Join-Path $dir '*.lnk') -ErrorAction SilentlyContinue | ForEach-Object { ` +
+		`$sc = $sh.CreateShortcut($_.FullName); ` +
+		`"$($_.BaseName)|$($_.FullName)|$($sc.TargetPath)" }`
+	cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return
+	}
+	var list []PinnedApp
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 3)
+		if len(parts) == 3 {
+			targetExe := strings.ToLower(filepath.Base(strings.TrimSpace(parts[2])))
+			list = append(list, PinnedApp{
+				Name:   strings.TrimSpace(parts[0]),
+				Lnk:    strings.TrimSpace(parts[1]),
+				Target: strings.TrimSuffix(targetExe, filepath.Ext(targetExe)),
+			})
+		}
+	}
+	pinnedMu.Lock()
+	cachedPinned = list
+	pinnedMu.Unlock()
+}
+
+func getPinnedApps() []PinnedApp {
+	pinnedMu.Lock()
+	if len(cachedPinned) == 0 {
+		pinnedMu.Unlock()
+		refreshPinnedApps()
+		pinnedMu.Lock()
+	}
+	res := make([]PinnedApp, len(cachedPinned))
+	copy(res, cachedPinned)
+	pinnedMu.Unlock()
+	return res
+}
+
+func activateWindow(hwnd uintptr) {
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if iconic != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+	}
+	fg, _, _ := procGetForegroundWindow.Call()
+	if fg == hwnd {
+		return
+	}
+	curTid, _, _ := procGetCurrentThreadId.Call()
+	var fgPid uint32
+	fgTid, _, _ := procGetWindowThreadProcId.Call(fg, uintptr(unsafe.Pointer(&fgPid)))
+	if fgTid != 0 && fgTid != curTid {
+		_, _, _ = procAttachThreadInput.Call(curTid, fgTid, 1)
+		_, _, _ = procSetForegroundWindow.Call(hwnd)
+		_, _, _ = procBringWindowToTop.Call(hwnd)
+		_, _, _ = procAttachThreadInput.Call(curTid, fgTid, 0)
+	} else {
+		_, _, _ = procSetForegroundWindow.Call(hwnd)
+		_, _, _ = procBringWindowToTop.Call(hwnd)
+	}
+}
+
+func toggleWindowState(hwnd uintptr) {
+	fg, _, _ := procGetForegroundWindow.Call()
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if hwnd == fg && iconic == 0 {
+		_, _, _ = procShowWindow.Call(hwnd, swMinimize)
+	} else {
+		activateWindow(hwnd)
+	}
+}
+
+func launchOrTogglePinned(lnkPath, targetProc string) {
+	wins := listOpenWindows()
+	if targetProc != "" {
+		for _, w := range wins {
+			if strings.EqualFold(w.Proc, targetProc) {
+				toggleWindowState(uintptr(w.Hwnd))
+				return
+			}
+		}
+	}
+	if lnkPath != "" {
+		cmd := exec.Command("cmd", "/c", "start", "", lnkPath)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = cmd.Start()
+	}
+}
+
+var (
+	enumMons   []uintptr
+	enumMonsMu sync.Mutex
+)
+
+func enumMonitorsCb(hMon, hdc, lprc, lParam uintptr) uintptr {
+	enumMons = append(enumMons, hMon)
+	return 1
+}
+
+func getMonitorWorkArea(hMon uintptr) (rect, bool) {
+	var mi monitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	return mi.RcWork, r != 0
+}
+
+func tileActiveWindow(mode string) {
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return
+	}
+	hMon, _, _ := procMonitorFromWindow.Call(hwnd, 2) // MONITOR_DEFAULTTONEAREST
+	if hMon == 0 {
+		return
+	}
+	work, ok := getMonitorWorkArea(hMon)
+	if !ok {
+		return
+	}
+	w := work.Right - work.Left
+	h := work.Bottom - work.Top
+	isPortrait := h > w
+
+	const swpNoZOrder = 0x0004
+	const swpNoActivate = 0x0010
+
+	switch mode {
+	case "FULL":
+		_, _, _ = procShowWindow.Call(hwnd, swMaximize)
+	case "HALF1":
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+		if isPortrait {
+			_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(work.Left), uintptr(work.Top), uintptr(w), uintptr(h/2), swpNoZOrder|swpNoActivate)
+		} else {
+			_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(work.Left), uintptr(work.Top), uintptr(w/2), uintptr(h), swpNoZOrder|swpNoActivate)
+		}
+	case "HALF2":
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+		if isPortrait {
+			_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(work.Left), uintptr(work.Top+h/2), uintptr(w), uintptr(h-h/2), swpNoZOrder|swpNoActivate)
+		} else {
+			_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(work.Left+w/2), uintptr(work.Top), uintptr(w-w/2), uintptr(h), swpNoZOrder|swpNoActivate)
+		}
+	case "NEXT":
+		enumMonsMu.Lock()
+		enumMons = nil
+		_, _, _ = procEnumDisplayMonitors.Call(0, 0, enumMonPtr, 0)
+		mons := make([]uintptr, len(enumMons))
+		copy(mons, enumMons)
+		enumMonsMu.Unlock()
+
+		if len(mons) < 2 {
+			return
+		}
+		idx := 0
+		for i, m := range mons {
+			if m == hMon {
+				idx = i
+				break
+			}
+		}
+		nextMon := mons[(idx+1)%len(mons)]
+		nextWork, ok2 := getMonitorWorkArea(nextMon)
+		if !ok2 {
+			return
+		}
+		nw := nextWork.Right - nextWork.Left
+		nh := nextWork.Bottom - nextWork.Top
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+		_, _, _ = procSetWindowPos.Call(hwnd, 0, uintptr(nextWork.Left), uintptr(nextWork.Top), uintptr(nw), uintptr(nh), swpNoZOrder|swpNoActivate)
+		_, _, _ = procShowWindow.Call(hwnd, swMaximize)
+	}
+}
+
+// --- Seadistusfailid ja HTTP server ---
+
 const defaultConfigTxt = `# MoKe nuppude seadistusfail (muuda julgelt Notepadiga!)
-# Formaat: Silt | Tüüp | Käsk | Grupp (riba1, riba2, riba3, ring)
-# Tüübid: KEY (nt WIN+CTRL+SHIFT+R või makro CTRL+C;CTRL+V), TEXT (suvaline tekst), BRIGHT (10 või -10)
+# Formaat: Silt | Tüüp | Käsk | Grupp (riba1, riba2, riba3, ring) | Valikuline: KEEP (jätab Ringi lahti)
 
 „ | TEXT | „ | riba1
 “ | TEXT | “ | riba1
 ’ | TEXT | ’ | riba1
 – | TEXT | – | riba1
-Ctrl+↵ | KEY | CTRL+ENTER | riba1
+Reserv | TEXT | … | riba1
 
-Copy | KEY | CTRL+C | riba2
-Paste | KEY | CTRL+V | riba2
-Undo | KEY | CTRL+Z | riba2
-Txt | KEY | WIN+SHIFT+T | riba2
-Crop | KEY | WIN+CTRL+SHIFT+R | riba2
+Ins | KEY | INS | riba2
+Del | KEY | DEL | riba2
+Ctrl+↵ | KEY | CTRL+ENTER | riba2
+Lõikel. | KEY | WIN+V | riba2
+Lõige | KEY | WIN+SHIFT+S | riba2
 
-Cut | KEY | CTRL+X | riba3
 Redo | KEY | CTRL+Y | riba3
-ESC | KEY | ESC | riba3
-Ctrl+Ins | KEY | CTRL+INS | riba3
-Win+Tab | KEY | WIN+TAB | riba3
+Undo | KEY | CTRL+Z | riba3
+Cut | KEY | CTRL+X | riba3
+Paste | KEY | CTRL+V | riba3
+Copy | KEY | CTRL+C | riba3
 
-Bright+ | BRIGHT | 10 | ring
-Bright- | BRIGHT | -10 | ring
+Bright+ | BRIGHT | 10 | ring | KEEP
+Bright- | BRIGHT | -10 | ring | KEEP
 F11 | KEY | F11 | ring
 Print | KEY | PRINT | ring
 Task | KEY | CTRL+SHIFT+ESC | ring
 Pause | KEY | PAUSE | ring
-Vol+ | KEY | VOL+ | ring
-Vol- | KEY | VOL- | ring
+Vol+ | KEY | VOL+ | ring | KEEP
+Vol- | KEY | VOL- | ring | KEEP
 Mute | KEY | MUTE | ring
 Voice | KEY | WIN+H | ring
 `
 
-func ensureConfigPath() string {
+const defaultPromptsTxt = `# MoKe korduvad tekstid / AI promptid
+# Pane iga pealkiri nurksulgudesse [Pealkiri] ja järgnevatele ridadele tekst ise.
+
+[AI: Kokkuvõte eesti keeles]
+Tee sellest tekstist lühike ja selge kokkuvõte 5 punktina eesti keeles:
+
+[AI: Paranda sõnastust]
+Paranda järgneva teksti õigekiri ja tee sõnastus sujuvamaks, säilitades algse mõtte:
+
+[Kiri: Tänan vastuse eest]
+Tere!
+
+Tänan kiire vastuse eest. Vaatan materjalid üle ja annan esimesel võimalusel märku.
+
+Parimate soovidega
+`
+
+func ensureFiles() (string, string) {
 	exePath, err := os.Executable()
 	dir := "."
 	if err == nil {
@@ -428,11 +846,16 @@ func ensureConfigPath() string {
 	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
 		_ = os.WriteFile(cfgPath, []byte(defaultConfigTxt), 0644)
 	}
-	return cfgPath
+	prmPath := filepath.Join(dir, "prompts.txt")
+	if _, err := os.Stat(prmPath); os.IsNotExist(err) {
+		_ = os.WriteFile(prmPath, []byte(defaultPromptsTxt), 0644)
+	}
+	return cfgPath, prmPath
 }
 
-func startConfigServer(cfgPath string) {
+func startHttpServer(cfgPath, prmPath string) {
 	mux := http.NewServeMux()
+
 	mux.HandleFunc("/config.txt", func(w http.ResponseWriter, r *http.Request) {
 		data, err := os.ReadFile(cfgPath)
 		if err != nil {
@@ -442,6 +865,57 @@ func startConfigServer(cfgPath string) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write(data)
 	})
+
+	mux.HandleFunc("/prompts.txt", func(w http.ResponseWriter, r *http.Request) {
+		data, err := os.ReadFile(prmPath)
+		if err != nil {
+			http.Error(w, "prompts.txt puudub", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write(data)
+	})
+
+	mux.HandleFunc("/paste", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
+		if err != nil {
+			http.Error(w, "Viga", http.StatusBadRequest)
+			return
+		}
+		go pasteTextViaClipboard(string(body))
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("/apps", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("refresh") == "1" {
+			refreshPinnedApps()
+		}
+		payload := AppsPayload{
+			Windows: listOpenWindows(),
+			Pinned:  getPinnedApps(),
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(payload)
+	})
+
+	mux.HandleFunc("/app-action", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Hwnd   int64  `json:"hwnd"`
+			Lnk    string `json:"lnk"`
+			Target string `json:"target"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Vigane JSON", http.StatusBadRequest)
+			return
+		}
+		if req.Hwnd != 0 {
+			toggleWindowState(uintptr(req.Hwnd))
+		} else {
+			launchOrTogglePinned(req.Lnk, req.Target)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
 	_ = http.ListenAndServe(":47778", mux)
 }
 
@@ -486,7 +960,7 @@ func startUdpServer() {
 		hostname = "Windows-PC"
 	}
 
-	buf := make([]byte, 4096)
+	buf := make([]byte, 8192)
 	for {
 		n, remote, err := conn.ReadFromUDP(buf)
 		if err != nil {
@@ -557,6 +1031,11 @@ func startUdpServer() {
 					adjustBrightness(d)
 				}
 			}
+		case "TILE":
+			if len(parts) >= 2 {
+				mode := parts[1]
+				go tileActiveWindow(mode)
+			}
 		}
 	}
 }
@@ -587,7 +1066,7 @@ func toggleAutostart() {
 }
 
 func addTrayIcon(hwnd uintptr) {
-	icon, _, _ := procLoadIconW.Call(0, 32512) // IDI_APPLICATION
+	icon, _, _ := procLoadIconW.Call(0, 32512)
 	var nid notifyIconDataW
 	nid.CbSize = uint32(unsafe.Sizeof(nid))
 	nid.HWnd = hwnd
@@ -623,6 +1102,7 @@ func showTrayMenu(hwnd uintptr) {
 	_, _, _ = procAppendMenuW.Call(menu, mfString|mfGrayed, idInfoIP, uintptr(unsafe.Pointer(u16Ptr(ipLabel))))
 	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	_, _, _ = procAppendMenuW.Call(menu, mfString, idOpenConfig, uintptr(unsafe.Pointer(u16Ptr("Ava seaded (config.txt)"))))
+	_, _, _ = procAppendMenuW.Call(menu, mfString, idOpenPrompts, uintptr(unsafe.Pointer(u16Ptr("Ava tekstid (prompts.txt)"))))
 	_, _, _ = procAppendMenuW.Call(menu, mfString, idOpenFolder, uintptr(unsafe.Pointer(u16Ptr("Ava MoKe kaust"))))
 
 	autoFlags := uintptr(mfString)
@@ -656,6 +1136,8 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		switch uint32(wParam & 0xFFFF) {
 		case idOpenConfig:
 			_ = exec.Command("notepad.exe", globalCfgPath).Start()
+		case idOpenPrompts:
+			_ = exec.Command("notepad.exe", globalPrmPath).Start()
 		case idOpenFolder:
 			_ = exec.Command("explorer.exe", filepath.Dir(globalCfgPath)).Start()
 		case idToggleAuto:
@@ -683,8 +1165,9 @@ func main() {
 		return
 	}
 
-	globalCfgPath = ensureConfigPath()
-	go startConfigServer(globalCfgPath)
+	globalCfgPath, globalPrmPath = ensureFiles()
+	go refreshPinnedApps()
+	go startHttpServer(globalCfgPath, globalPrmPath)
 	go startUdpServer()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
