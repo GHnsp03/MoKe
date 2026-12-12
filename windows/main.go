@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,9 +18,38 @@ import (
 )
 
 var (
-	user32        = syscall.NewLazyDLL("user32.dll")
-	procSendInput = user32.NewProc("SendInput")
+	user32   = syscall.NewLazyDLL("user32.dll")
+	shell32  = syscall.NewLazyDLL("shell32.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+
+	procSendInput             = user32.NewProc("SendInput")
+	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW        = user32.NewProc("DefWindowProcW")
+	procGetMessageW           = user32.NewProc("GetMessageW")
+	procTranslateMessage      = user32.NewProc("TranslateMessage")
+	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
+	procPostMessageW          = user32.NewProc("PostMessageW")
+	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
+	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
+	procGetCursorPos          = user32.NewProc("GetCursorPos")
+	procLoadIconW             = user32.NewProc("LoadIconW")
+	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
+	procDestroyMenu           = user32.NewProc("DestroyMenu")
+	procAppendMenuW           = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
+	procMessageBoxW           = user32.NewProc("MessageBoxW")
+	procRegisterWindowMessage = user32.NewProc("RegisterWindowMessageW")
+
+	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
+	procCreateMutexW     = kernel32.NewProc("CreateMutexW")
+
 	brightMu      sync.Mutex
+	globalCfgPath string
+	trayHwnd      uintptr
+	wmTaskbar     uint32
+	wndProcPtr    = syscall.NewCallback(trayWndProc)
 )
 
 const (
@@ -39,6 +69,29 @@ const (
 	keyEventExtended = 0x0001
 	keyEventKeyUp    = 0x0002
 	keyEventUnicode  = 0x0004
+
+	wmCommand   = 0x0111
+	wmDestroy   = 0x0002
+	wmLButtonUp = 0x0202
+	wmRButtonUp = 0x0205
+	wmTrayIcon  = 0x8001
+
+	nimAdd    = 0x00000000
+	nimDelete = 0x00000002
+	nifMsg    = 0x00000001
+	nifIcon   = 0x00000002
+	nifTip    = 0x00000004
+
+	mfString    = 0x0000
+	mfGrayed    = 0x0001
+	mfChecked   = 0x0008
+	mfSeparator = 0x0800
+
+	idInfoIP     = 1000
+	idOpenConfig = 1001
+	idOpenFolder = 1002
+	idToggleAuto = 1003
+	idExit       = 1004
 )
 
 type mouseInput struct {
@@ -69,11 +122,66 @@ type inputKB struct {
 	_    [8]byte
 }
 
+type wndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HbrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+type notifyIconDataW struct {
+	CbSize           uint32
+	HWnd             uintptr
+	UID              uint32
+	UFlags           uint32
+	UCallbackMessage uint32
+	HIcon            uintptr
+	SzTip            [128]uint16
+	DwState          uint32
+	DwStateMask      uint32
+	SzInfo           [256]uint16
+	UVersion         uint32
+	SzInfoTitle      [64]uint16
+	DwInfoFlags      uint32
+	GuidItem         [16]byte
+	HBalloonIcon     uintptr
+}
+
+type point struct {
+	X, Y int32
+}
+
+type winMsg struct {
+	HWnd    uintptr
+	Message uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      point
+}
+
+func u16Ptr(s string) *uint16 {
+	p, _ := syscall.UTF16PtrFromString(s)
+	return p
+}
+
+func showMsgBox(title, text string, flags uintptr) {
+	_, _, _ = procMessageBoxW.Call(0, uintptr(unsafe.Pointer(u16Ptr(text))), uintptr(unsafe.Pointer(u16Ptr(title))), flags)
+}
+
 func sendMouse(inputs []inputMouse) {
 	if len(inputs) == 0 {
 		return
 	}
-	procSendInput.Call(
+	_, _, _ = procSendInput.Call(
 		uintptr(len(inputs)),
 		uintptr(unsafe.Pointer(&inputs[0])),
 		unsafe.Sizeof(inputs[0]),
@@ -84,7 +192,7 @@ func sendKB(inputs []inputKB) {
 	if len(inputs) == 0 {
 		return
 	}
-	procSendInput.Call(
+	_, _, _ = procSendInput.Call(
 		uintptr(len(inputs)),
 		uintptr(unsafe.Pointer(&inputs[0])),
 		unsafe.Sizeof(inputs[0]),
@@ -230,7 +338,6 @@ func parseKeyToken(tok string) (uint16, bool) {
 	return 0, false
 }
 
-// Näited: "WIN+CTRL+SHIFT+R" või makro "CTRL+C;CTRL+V"
 func executeKeySpec(spec string) {
 	steps := strings.Split(spec, ";")
 	for i, step := range steps {
@@ -363,17 +470,13 @@ func getLocalIPs() []string {
 	return ips
 }
 
-func main() {
+func startUdpServer() {
 	const udpPort = 47777
-	cfgPath := ensureConfigPath()
-	go startConfigServer(cfgPath)
-
 	addr := net.UDPAddr{Port: udpPort, IP: net.IPv4zero}
 	conn, err := net.ListenUDP("udp4", &addr)
 	if err != nil {
-		fmt.Printf("Viga pordi %d avamisel: %v\n", udpPort, err)
-		fmt.Println("Vajuta Enter sulgemiseks...")
-		_, _ = fmt.Scanln()
+		showMsgBox("MoKe Receiver viga", fmt.Sprintf("Port %d on juba hõivatud:\n%v", udpPort, err), 0x10)
+		os.Exit(1)
 		return
 	}
 	defer conn.Close()
@@ -382,18 +485,6 @@ func main() {
 	if hostname == "" {
 		hostname = "Windows-PC"
 	}
-
-	fmt.Println("==========================================")
-	fmt.Printf("  MoKe Receiver tootab! (UDP %d / Config HTTP 47778)\n", udpPort)
-	fmt.Println("==========================================")
-	fmt.Printf("Arvuti nimi: %s\n", hostname)
-	fmt.Printf("Nuppude fail: %s\n", cfgPath)
-	fmt.Println("Kohalikud IP aadressid:")
-	for _, ip := range getLocalIPs() {
-		fmt.Printf("  -> %s\n", ip)
-	}
-	fmt.Println("\nKui Windowsi tulemuur kusib luba, vajuta 'Allow access'.")
-	fmt.Println("Sulgemiseks vajuta Ctrl+C voi sulge aken.")
 
 	buf := make([]byte, 4096)
 	for {
@@ -467,5 +558,163 @@ func main() {
 				}
 			}
 		}
+	}
+}
+
+const regRunKey = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+const regValName = "MoKeReceiver"
+
+func isAutostartEnabled() bool {
+	cmd := exec.Command("reg", "query", regRunKey, "/v", regValName)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Run() == nil
+}
+
+func toggleAutostart() {
+	if isAutostartEnabled() {
+		cmd := exec.Command("reg", "delete", regRunKey, "/v", regValName, "/f")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = cmd.Run()
+	} else {
+		exePath, err := os.Executable()
+		if err != nil {
+			return
+		}
+		cmd := exec.Command("reg", "add", regRunKey, "/v", regValName, "/t", "REG_SZ", "/d", `"`+exePath+`"`, "/f")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		_ = cmd.Run()
+	}
+}
+
+func addTrayIcon(hwnd uintptr) {
+	icon, _, _ := procLoadIconW.Call(0, 32512) // IDI_APPLICATION
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = hwnd
+	nid.UID = 1
+	nid.UFlags = nifMsg | nifIcon | nifTip
+	nid.UCallbackMessage = wmTrayIcon
+	nid.HIcon = icon
+	tip, _ := syscall.UTF16FromString("MoKe Receiver (töötab taustal)")
+	copy(nid.SzTip[:], tip)
+	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+}
+
+func removeTrayIcon(hwnd uintptr) {
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = hwnd
+	nid.UID = 1
+	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+}
+
+func showTrayMenu(hwnd uintptr) {
+	menu, _, _ := procCreatePopupMenu.Call()
+	if menu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(menu)
+
+	ips := getLocalIPs()
+	ipLabel := "IP: puudub"
+	if len(ips) > 0 {
+		ipLabel = "IP: " + strings.Join(ips, " / ")
+	}
+	_, _, _ = procAppendMenuW.Call(menu, mfString|mfGrayed, idInfoIP, uintptr(unsafe.Pointer(u16Ptr(ipLabel))))
+	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	_, _, _ = procAppendMenuW.Call(menu, mfString, idOpenConfig, uintptr(unsafe.Pointer(u16Ptr("Ava seaded (config.txt)"))))
+	_, _, _ = procAppendMenuW.Call(menu, mfString, idOpenFolder, uintptr(unsafe.Pointer(u16Ptr("Ava MoKe kaust"))))
+
+	autoFlags := uintptr(mfString)
+	if isAutostartEnabled() {
+		autoFlags |= mfChecked
+	}
+	_, _, _ = procAppendMenuW.Call(menu, autoFlags, idToggleAuto, uintptr(unsafe.Pointer(u16Ptr("Käivita koos Windowsiga"))))
+	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	_, _, _ = procAppendMenuW.Call(menu, mfString, idExit, uintptr(unsafe.Pointer(u16Ptr("Välju"))))
+
+	var pt point
+	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
+	_, _, _ = procTrackPopupMenu.Call(menu, 0x0000, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
+	_, _, _ = procPostMessageW.Call(hwnd, 0, 0, 0)
+}
+
+func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	if wmTaskbar != 0 && msg == wmTaskbar {
+		addTrayIcon(hwnd)
+		return 0
+	}
+	switch msg {
+	case wmTrayIcon:
+		if lParam == wmRButtonUp || lParam == wmLButtonUp {
+			showTrayMenu(hwnd)
+		}
+		return 0
+	case wmCommand:
+		switch uint32(wParam & 0xFFFF) {
+		case idOpenConfig:
+			_ = exec.Command("notepad.exe", globalCfgPath).Start()
+		case idOpenFolder:
+			_ = exec.Command("explorer.exe", filepath.Dir(globalCfgPath)).Start()
+		case idToggleAuto:
+			toggleAutostart()
+		case idExit:
+			removeTrayIcon(hwnd)
+			_, _, _ = procPostQuitMessage.Call(0)
+		}
+		return 0
+	case wmDestroy:
+		removeTrayIcon(hwnd)
+		_, _, _ = procPostQuitMessage.Call(0)
+		return 0
+	}
+	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func main() {
+	runtime.LockOSThread()
+
+	_, _, err := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(u16Ptr("Local\\MoKeReceiverSingleInstance"))))
+	if errno, ok := err.(syscall.Errno); ok && errno == 183 {
+		showMsgBox("MoKe Receiver", "MoKe Receiver töötab juba all tegumiribal (kella juures)!", 0x40)
+		return
+	}
+
+	globalCfgPath = ensureConfigPath()
+	go startConfigServer(globalCfgPath)
+	go startUdpServer()
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	clsName := u16Ptr("MoKeTrayWndClass")
+
+	wc := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   wndProcPtr,
+		HInstance:     hInst,
+		LpszClassName: clsName,
+	}
+	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	wmMsg, _, _ := procRegisterWindowMessage.Call(uintptr(unsafe.Pointer(u16Ptr("TaskbarCreated"))))
+	wmTaskbar = uint32(wmMsg)
+
+	trayHwnd, _, _ = procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(clsName)),
+		uintptr(unsafe.Pointer(u16Ptr("MoKeTray"))),
+		0, 0, 0, 0, 0, 0, 0, hInst, 0,
+	)
+	addTrayIcon(trayHwnd)
+
+	var m winMsg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 }
