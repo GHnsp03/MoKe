@@ -16,7 +16,6 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sign
 import kotlin.math.sin
 
 class TrackpadView(
@@ -40,6 +39,10 @@ class TrackpadView(
         color = Color.parseColor("#153243")
         style = Paint.Style.FILL
     }
+    private val autoScrollEdgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0F766E")
+        style = Paint.Style.FILL
+    }
     private val edgeLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#2E6480")
         strokeWidth = 2f
@@ -54,6 +57,11 @@ class TrackpadView(
         color = Color.parseColor("#3B6980")
         textSize = 28f
         textAlign = Paint.Align.CENTER
+    }
+    private val activeScrollTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
     }
     private val cursorRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#5538BDF8")
@@ -107,6 +115,9 @@ class TrackpadView(
     private var vy = 0f
     private var inertiaActive = false
 
+    private var autoScrollActive = false
+    private var autoScrollStep = 0
+
     private val longPressRunnable = Runnable {
         if (activeZone == ZONE_PAD && !movedBeyondSlop && !isDragging) {
             longPressFired = true
@@ -132,6 +143,23 @@ class TrackpadView(
         }
     }
 
+    private val autoScrollRunnable = object : Runnable {
+        override fun run() {
+            if (!autoScrollActive || autoScrollStep == 0) return
+            engine.scrollVertical(autoScrollStep)
+            postOnAnimation(this)
+        }
+    }
+
+    fun stopAutoScroll() {
+        if (autoScrollActive) {
+            autoScrollActive = false
+            autoScrollStep = 0
+            removeCallbacks(autoScrollRunnable)
+            invalidate()
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
@@ -148,10 +176,10 @@ class TrackpadView(
         canvas.drawRoundRect(rect, r, r, edgeBgPaint)
         canvas.restore()
 
-        // Parem serv (Z+ / Z- või Kerimine)
+        // Parem serv (Z+ / Z- või Keri + Vabakäik)
         canvas.save()
         canvas.clipRect(w - edgeW, 2f, w - 2f, h - 2f)
-        canvas.drawRoundRect(rect, r, r, edgeBgPaint)
+        canvas.drawRoundRect(rect, r, r, if (autoScrollActive) autoScrollEdgePaint else edgeBgPaint)
         canvas.restore()
 
         canvas.drawLine(edgeW, 12f, edgeW, h - 12f, edgeLinePaint)
@@ -163,15 +191,24 @@ class TrackpadView(
         canvas.drawText("LUUP", edgeW / 2f, h / 2f, hintPaint.apply { textSize = 9f * density })
         canvas.drawText("W-", edgeW / 2f, h - 14f * density, labelPaint)
 
-        val rightTop = if (rightEdgeZoomMode) "Z+" else "▲"
-        val rightMid = if (rightEdgeZoomMode) "SUUM" else "KERI"
-        val rightBot = if (rightEdgeZoomMode) "Z-" else "▼"
-        canvas.drawText(rightTop, w - edgeW / 2f, 24f * density, labelPaint)
-        canvas.drawText(rightMid, w - edgeW / 2f, h / 2f, hintPaint)
-        canvas.drawText(rightBot, w - edgeW / 2f, h - 14f * density, labelPaint)
+        if (autoScrollActive) {
+            activeScrollTextPaint.textSize = 11f * density
+            val arrow = if (autoScrollStep < 0) "▼" else "▲"
+            canvas.drawText("KERIB", w - edgeW / 2f, h / 2f - 10f * density, activeScrollTextPaint)
+            canvas.drawText(arrow, w - edgeW / 2f, h / 2f + 8f * density, activeScrollTextPaint)
+        } else {
+            val rightTop = if (rightEdgeZoomMode) "Z+" else "▲"
+            val rightMid = if (rightEdgeZoomMode) "SUUM" else "KERI"
+            val rightBot = if (rightEdgeZoomMode) "Z-" else "▼"
+            canvas.drawText(rightTop, w - edgeW / 2f, 24f * density, labelPaint)
+            canvas.drawText(rightMid, w - edgeW / 2f, h / 2f, hintPaint)
+            canvas.drawText(rightBot, w - edgeW / 2f, h - 14f * density, labelPaint)
+        }
 
         hintPaint.textSize = 11f * density
-        if (isDragging) {
+        if (autoScrollActive) {
+            canvas.drawText("Vabakäik aktiivne — puuduta peatamiseks", w / 2f, h - 14f * density, activeScrollTextPaint.apply { textSize = 11f * density })
+        } else if (isDragging) {
             canvas.drawText("LOHISTAMINE AKTIIVNE", w / 2f, h / 2f, dragBadgePaint)
         } else {
             canvas.drawText("Puuduta = Vasak | Hoia = Parem | 2x+Hoia = Lohista", w / 2f, h - 14f * density, hintPaint)
@@ -185,6 +222,14 @@ class TrackpadView(
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (autoScrollActive) {
+                    stopAutoScroll()
+                    activeZone = ZONE_NONE
+                    touchActive = false
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    return true
+                }
+
                 inertiaActive = false
                 removeCallbacks(inertiaRunnable)
                 removeCallbacks(longPressRunnable)
@@ -219,12 +264,16 @@ class TrackpadView(
                     }
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                } else if (activeZone == ZONE_RIGHT_EDGE && !rightEdgeZoomMode) {
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
                 }
                 invalidate()
                 return true
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (activeZone == ZONE_NONE) return true
                 if (ev.pointerCount == 2) {
                     removeCallbacks(longPressRunnable)
                     if (isDragging) {
@@ -241,6 +290,7 @@ class TrackpadView(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (activeZone == ZONE_NONE) return true
                 if (activeZone == ZONE_TWO_FINGER && ev.pointerCount >= 2) {
                     val cx = (ev.getX(0) + ev.getX(1)) / 2f
                     val cy = (ev.getY(0) + ev.getY(1)) / 2f
@@ -306,7 +356,7 @@ class TrackpadView(
                                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             }
                         } else {
-                            // Kiire MagSpeed-stiilis kerimine
+                            velocityTracker?.addMovement(ev)
                             val scrollAmt = (-dy * 3.8f).roundToInt()
                             if (scrollAmt != 0) {
                                 engine.scrollVertical(scrollAmt)
@@ -370,6 +420,21 @@ class TrackpadView(
                                     lastLeftEdgeTapTime = 0L
                                 } else {
                                     lastLeftEdgeTapTime = now
+                                }
+                            }
+                        }
+                        ZONE_RIGHT_EDGE -> {
+                            if (!rightEdgeZoomMode && movedBeyondSlop) {
+                                velocityTracker?.let { vt ->
+                                    vt.computeCurrentVelocity(1000, 12000f)
+                                    val speedDp = abs(vt.yVelocity) / density
+                                    if (speedDp > 260f) {
+                                        val mag = ((speedDp - 200f) / 14f).coerceIn(25f, 360f).roundToInt()
+                                        autoScrollStep = if (vt.yVelocity > 0f) -mag else mag
+                                        autoScrollActive = true
+                                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        postOnAnimation(autoScrollRunnable)
+                                    }
                                 }
                             }
                         }
@@ -664,9 +729,11 @@ class ActionsRingOverlay(
                     val chosen = buttons[hoveredIndex]
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     hoveredIndex = -1
+                    invalidate()
                     onSelect(chosen)
                 } else {
                     hoveredIndex = -1
+                    invalidate()
                     onClose()
                 }
                 return true
