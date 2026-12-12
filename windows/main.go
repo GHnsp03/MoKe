@@ -640,12 +640,13 @@ func showTrayMenu(hwnd uintptr) {
 	_, _, _ = procPostMessageW.Call(hwnd, 0, 0, 0)
 }
 
-func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	if wmTaskbar != 0 && msg == wmTaskbar {
+func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	m := uint32(msg)
+	if wmTaskbar != 0 && m == wmTaskbar {
 		addTrayIcon(hwnd)
 		return 0
 	}
-	switch msg {
+	switch m {
 	case wmTrayIcon:
 		if lParam == wmRButtonUp || lParam == wmLButtonUp {
 			showTrayMenu(hwnd)
@@ -669,7 +670,7 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
 	}
-	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	ret, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 	return ret
 }
 
