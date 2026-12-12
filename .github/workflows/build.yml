@@ -19,7 +19,7 @@ jobs:
 
       - name: Build MoKeReceiver.exe
         working-directory: windows
-        run: GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o MoKeReceiver.exe .
+        run: GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -H=windowsgui" -o MoKeReceiver.exe .
 
       - name: Upload MoKeReceiver.exe
         uses: actions/upload-artifact@v4
